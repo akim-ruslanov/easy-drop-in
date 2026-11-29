@@ -1,47 +1,110 @@
-name: Deploy frontend to GitHub Pages
+name: Build and Deploy to Self-Hosted Server (Coolify)
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild without Docker cache in Coolify'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
 
 jobs:
-  build:
+  ci:
+    name: Build & Test
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: frontend
+    concurrency:
+      group: ci-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - run: npm ci
-      - run: npm run build
-        env:
-          VITE_API_URL: ${{ secrets.VITE_API_URL }}
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: frontend/dist
+
+      - name: Run backend tests
+        run: node --test backend/*.test.mjs
+
+      - name: Build Docker image
+        run: docker build -t easy-drop-in:ci .
+
+      - name: Smoke-test container
+        run: |
+          docker run -d --name edi-ci -p 18787:8787 -e AUTH_SECRET=ci-smoke-secret easy-drop-in:ci
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:18787/health | grep -q '"ok":true'; then
+              curl -fsS http://127.0.0.1:18787/ | grep -qi 'easy drop-in'
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs edi-ci
+          exit 1
+
+      - name: Clean up smoke-test container
+        if: always()
+        run: docker rm -f edi-ci || true
 
   deploy:
-    needs: build
+    name: Trigger Coolify Deploy
+    needs: ci
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: deploy-coolify
+      cancel-in-progress: false
+    env:
+      TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+      TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+      COOLIFY_WEBHOOK_URL: ${{ secrets.COOLIFY_WEBHOOK_URL }}
+      COOLIFY_API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
     steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Connect to Tailscale
+        if: env.TS_OAUTH_CLIENT_ID != '' && env.TS_OAUTH_SECRET != ''
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Trigger Coolify deployment webhook
+        env:
+          FORCE_REBUILD: ${{ inputs.force || false }}
+        run: |
+          if [ -z "$COOLIFY_WEBHOOK_URL" ] || [ -z "$COOLIFY_API_TOKEN" ]; then
+            echo "::error::Missing COOLIFY_WEBHOOK_URL or COOLIFY_API_TOKEN repository secrets."
+            exit 1
+          fi
+
+          DEPLOY_URL="$COOLIFY_WEBHOOK_URL"
+          if [ "$FORCE_REBUILD" = "true" ]; then
+            case "$DEPLOY_URL" in
+              *force=false*) DEPLOY_URL="${DEPLOY_URL/force=false/force=true}" ;;
+              *force=true*) ;;
+              *\?*) DEPLOY_URL="${DEPLOY_URL}&force=true" ;;
+              *) DEPLOY_URL="${DEPLOY_URL}?force=true" ;;
+            esac
+          fi
+
+          echo "Triggering Coolify deployment..."
+          HTTP_CODE=$(curl -sS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 \
+            -o /tmp/coolify-response \
+            -w '%{http_code}' \
+            -H "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
+            "$DEPLOY_URL")
+
+          echo "Coolify API status: ${HTTP_CODE}"
+          cat /tmp/coolify-response
+          echo
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Coolify deploy webhook failed with HTTP ${HTTP_CODE}"
+            exit 1
+          fi

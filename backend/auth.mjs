@@ -1,13 +1,13 @@
 import { randomUUID, randomBytes, scrypt as scryptCb, createHmac, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createJsonStore } from './storage.mjs';
 
 // Minimal email+password auth: scrypt password hashing (Node built-in) and
 // stateless HMAC-signed session tokens. Users (and their favourites/webhook
-// preferences) live in DynamoDB in Lambda, or a JSON file locally.
+// preferences) live in DynamoDB in Lambda, or a JSON file under DATA_DIR
+// (default backend/.cache) when self-hosted / local.
 const scrypt = promisify(scryptCb);
-const LOCAL_FILE = new URL('./.cache/users.json', import.meta.url);
-const LOCAL_DIR = new URL('./.cache/', import.meta.url);
+const usersStore = createJsonStore('users.json', () => ({}));
 const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 64 };
 const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -17,11 +17,13 @@ function tableName() {
 function secret() {
   const s = process.env.AUTH_SECRET || '';
   if (s) return s;
-  // Local dev only (no DynamoDB): fall back to a fixed throwaway secret so
-  // `node server.mjs` / `./dev.sh` work with no setup. In Lambda, USERS_TABLE
-  // is always set and AUTH_SECRET is required — sign-up/login stay disabled
-  // until it is configured.
-  if (!tableName()) return 'easy-drop-in-dev-secret-do-not-use-in-production';
+  // Local dev only (not production, no DynamoDB): fall back to a fixed throwaway
+  // secret so `node server.mjs` / `./dev.sh` work with no setup. In production
+  // (NODE_ENV=production) or Lambda (USERS_TABLE set), AUTH_SECRET is required
+  // and sign-up/login stay disabled until it is configured.
+  if (!tableName() && process.env.NODE_ENV !== 'production') {
+    return 'easy-drop-in-dev-secret-do-not-use-in-production';
+  }
   throw new Error('AUTH_SECRET is not configured');
 }
 
@@ -87,18 +89,6 @@ export function sessionFrom(event) {
 
 // --- user store -----------------------------------------------------------
 
-async function localRead() {
-  try {
-    return JSON.parse(await readFile(LOCAL_FILE, 'utf8'));
-  } catch {
-    return {};
-  }
-}
-async function localWriteAll(map) {
-  await mkdir(LOCAL_DIR, { recursive: true });
-  await writeFile(LOCAL_FILE, JSON.stringify(map, null, 2));
-}
-
 let ddbPromise = null;
 async function ddb() {
   if (!ddbPromise) {
@@ -114,7 +104,7 @@ async function ddb() {
 export async function getUser(email) {
   const key = String(email || '').toLowerCase();
   if (!key) return null;
-  if (!tableName()) return (await localRead())[key] || null;
+  if (!tableName()) return (await usersStore.read())[key] || null;
   const { GetCommand } = await import('@aws-sdk/lib-dynamodb');
   const res = await (await ddb()).send(new GetCommand({ TableName: tableName(), Key: { email: key } }));
   return res.Item || null;
@@ -122,14 +112,15 @@ export async function getUser(email) {
 
 async function putUser(user, { createOnly }) {
   if (!tableName()) {
-    const map = await localRead();
-    if (createOnly && map[user.email]) {
-      const err = new Error('An account with that email already exists');
-      err.code = 'EXISTS';
-      throw err;
-    }
-    map[user.email] = user;
-    await localWriteAll(map);
+    await usersStore.update((map) => {
+      if (createOnly && map[user.email]) {
+        const err = new Error('An account with that email already exists');
+        err.code = 'EXISTS';
+        throw err;
+      }
+      map[user.email] = user;
+      return { next: map };
+    });
     return;
   }
   const { PutCommand } = await import('@aws-sdk/lib-dynamodb');

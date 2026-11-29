@@ -6,3 +6,4 @@ dist/
 .aws-sam/
 .cache/
 backend/samconfig.toml
+SELF_HOSTING.md
