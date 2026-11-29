@@ -95,8 +95,10 @@ jobs:
 
           echo "Triggering Coolify deployment..."
           HTTP_CODE=$(curl -sS --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 5 \
+            -X POST \
             -o /tmp/coolify-response \
             -w '%{http_code}' \
+            -H "Accept: application/json" \
             -H "Authorization: Bearer ${COOLIFY_API_TOKEN}" \
             "$DEPLOY_URL")
 
