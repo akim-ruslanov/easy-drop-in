@@ -1,6 +1,22 @@
 services:
   easy-drop-in:
     build: .
+    restart: unless-stopped
     ports:
-      - "8787:8787"
-      - "5173:5173"
+      - "${PORT:-8787}:8787"
+    environment:
+      NODE_ENV: production
+      PORT: 8787
+      DATA_DIR: /data
+      AUTH_SECRET: ${AUTH_SECRET:?Set AUTH_SECRET (e.g. openssl rand -hex 32)}
+      SPORTS_CALENDARS: ${SPORTS_CALENDARS:-46,10,9,15,11,49,5}
+      FEED_TTL_MS: ${FEED_TTL_MS:-1800000}
+      NOTIFY_KIND: ${NOTIFY_KIND:-ntfy}
+      NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
+      NOTIFY_TELEGRAM_CHAT_ID: ${NOTIFY_TELEGRAM_CHAT_ID:-}
+      NOTIFY_AUTH_TOKEN: ${NOTIFY_AUTH_TOKEN:-}
+    volumes:
+      - easy-drop-in-data:/data
+
+volumes:
+  easy-drop-in-data:

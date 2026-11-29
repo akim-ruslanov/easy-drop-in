@@ -1,11 +1,12 @@
+import { createJsonStore } from './storage.mjs';
+
 // Persistent cache for the merged events feed. In Lambda this is a single
-// S3 object; locally it is a JSON file under backend/.cache. Keeping one small
-// object means a cold start costs at most one S3 GET and a rebuild at most one
-// PUT, which stays well inside the S3 free tier.
+// S3 object; self-hosted / locally it is a JSON file under DATA_DIR (default
+// backend/.cache). Keeping one small object means a cold start costs at most
+// one S3 GET and a rebuild at most one PUT.
 const BUCKET = process.env.CACHE_BUCKET || '';
 const KEY = process.env.CACHE_KEY || 'feed.json';
-const FILE = new URL('./.cache/feed.json', import.meta.url);
-const DIR = new URL('./.cache/', import.meta.url);
+const feedStore = createJsonStore('feed.json', () => null, { pretty: false });
 
 let s3ClientPromise = null;
 
@@ -17,39 +18,33 @@ async function getS3Client() {
 }
 
 export async function readFeedCache() {
+  if (!BUCKET) return feedStore.read();
   try {
-    if (BUCKET) {
-      const { GetObjectCommand } = await import('@aws-sdk/client-s3');
-      const client = await getS3Client();
-      const res = await client.send(new GetObjectCommand({ Bucket: BUCKET, Key: KEY }));
-      const text = res.Body.transformToString
-        ? await res.Body.transformToString()
-        : await new Response(res.Body).text();
-      return JSON.parse(text);
-    }
-    const { readFile } = await import('node:fs/promises');
-    return JSON.parse(await readFile(FILE, 'utf8'));
+    const { GetObjectCommand } = await import('@aws-sdk/client-s3');
+    const client = await getS3Client();
+    const res = await client.send(new GetObjectCommand({ Bucket: BUCKET, Key: KEY }));
+    const text = res.Body.transformToString
+      ? await res.Body.transformToString()
+      : await new Response(res.Body).text();
+    return JSON.parse(text);
   } catch {
     return null;
   }
 }
 
 export async function writeFeedCache(data) {
-  const text = JSON.stringify(data);
-  if (BUCKET) {
-    const { PutObjectCommand } = await import('@aws-sdk/client-s3');
-    const client = await getS3Client();
-    await client.send(
-      new PutObjectCommand({
-        Bucket: BUCKET,
-        Key: KEY,
-        Body: text,
-        ContentType: 'application/json',
-      }),
-    );
+  if (!BUCKET) {
+    await feedStore.write(data);
     return;
   }
-  const { mkdir, writeFile } = await import('node:fs/promises');
-  await mkdir(DIR, { recursive: true });
-  await writeFile(FILE, text);
+  const { PutObjectCommand } = await import('@aws-sdk/client-s3');
+  const client = await getS3Client();
+  await client.send(
+    new PutObjectCommand({
+      Bucket: BUCKET,
+      Key: KEY,
+      Body: JSON.stringify(data),
+      ContentType: 'application/json',
+    }),
+  );
 }

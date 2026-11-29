@@ -1,7 +1,13 @@
 **/node_modules
 **/dist
+**/.cache
 .git
+.github
 .aws-sam
-.cache
-*.log
 .DS_Store
+.env
+*.log
+bootstrap
+backend/*.test.mjs
+git_key
+git_key.pub

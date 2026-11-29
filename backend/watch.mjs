@@ -1,16 +1,17 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { getSpots } from './anc.mjs';
 import { sendNotification } from './notify.mjs';
 import { getUser } from './auth.mjs';
+import { createJsonStore } from './storage.mjs';
 
 // "Watch" = notify the user (via webhook) the moment online registration opens
-// for a specific activity. Each watch stores a record and, in Lambda, an
-// EventBridge Scheduler one-time schedule that fires this same function with
-// { job: "watch", watchId }. No ANC credentials are involved.
-const LOCAL_FILE = new URL('./.cache/watches.json', import.meta.url);
-const LOCAL_DIR = new URL('./.cache/', import.meta.url);
+// for a specific activity. Each watch stores a record and is triggered either by
+// the in-process scheduler when self-hosted (server.mjs), or by an AWS
+// EventBridge Scheduler one-time schedule in Lambda. No ANC credentials are involved.
+const watchesStore = createJsonStore('watches.json', () => ({}));
 const TIME_ZONE = 'America/Vancouver';
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_ATTEMPTS = 3;
+const inFlightWatches = new Set();
 
 // --- time helpers ---------------------------------------------------------
 
@@ -88,56 +89,48 @@ async function ddb() {
   return ddbPromise;
 }
 
-async function localRead() {
-  try {
-    return JSON.parse(await readFile(LOCAL_FILE, 'utf8'));
-  } catch {
-    return {};
-  }
-}
-async function localWriteAll(map) {
-  await mkdir(LOCAL_DIR, { recursive: true });
-  await writeFile(LOCAL_FILE, JSON.stringify(map, null, 2));
-}
 async function putRecord(rec) {
   if (!tableName()) {
-    const map = await localRead();
-    map[rec.watchId] = rec;
-    await localWriteAll(map);
+    await watchesStore.update((map) => {
+      map[rec.watchId] = rec;
+      return { next: map };
+    });
     return;
   }
   const { PutCommand } = await import('@aws-sdk/lib-dynamodb');
   await (await ddb()).send(new PutCommand({ TableName: tableName(), Item: rec }));
 }
 async function getRecord(watchId) {
-  if (!tableName()) return (await localRead())[watchId] || null;
+  if (!tableName()) return (await watchesStore.read())[watchId] || null;
   const { GetCommand } = await import('@aws-sdk/lib-dynamodb');
   const res = await (await ddb()).send(new GetCommand({ TableName: tableName(), Key: { watchId } }));
   return res.Item || null;
 }
 async function deleteRecord(watchId) {
   if (!tableName()) {
-    const map = await localRead();
-    delete map[watchId];
-    await localWriteAll(map);
+    await watchesStore.update((map) => {
+      if (!(watchId in map)) return undefined;
+      delete map[watchId];
+      return { next: map };
+    });
     return;
   }
   const { DeleteCommand } = await import('@aws-sdk/lib-dynamodb');
   await (await ddb()).send(new DeleteCommand({ TableName: tableName(), Key: { watchId } }));
 }
 async function listRecords() {
-  if (!tableName()) return Object.values(await localRead());
+  if (!tableName()) return Object.values(await watchesStore.read());
   const { ScanCommand } = await import('@aws-sdk/lib-dynamodb');
   const res = await (await ddb()).send(new ScanCommand({ TableName: tableName() }));
   return res.Items || [];
 }
 async function markNotified(watchId) {
   if (!tableName()) {
-    const map = await localRead();
-    if (map[watchId]) {
+    await watchesStore.update((map) => {
+      if (!map[watchId]) return undefined;
       map[watchId].notified = true;
-      await localWriteAll(map);
-    }
+      return { next: map };
+    });
     return;
   }
   const { UpdateCommand } = await import('@aws-sdk/lib-dynamodb');
@@ -150,6 +143,15 @@ async function markNotified(watchId) {
       ExpressionAttributeValues: { ':t': true },
     }),
   );
+}
+async function recordFailedAttempt(watchId, errorMessage) {
+  if (tableName()) return;
+  await watchesStore.update((map) => {
+    if (!map[watchId]) return undefined;
+    map[watchId].attempts = (map[watchId].attempts || 0) + 1;
+    map[watchId].lastError = String(errorMessage || 'Notification failed').slice(0, 200);
+    return { next: map };
+  });
 }
 
 // --- scheduler ------------------------------------------------------------
@@ -192,7 +194,7 @@ function toItem(rec) {
   };
 }
 
-export async function createWatch(input, { targetArn, email } = {}) {
+export async function createWatch(input, { targetArn, email, localScheduler = false } = {}) {
   const owner = String(email || '')
     .trim()
     .toLowerCase();
@@ -205,8 +207,8 @@ export async function createWatch(input, { targetArn, email } = {}) {
   await putRecord({ ...toItem(rec), email: owner, scheduleName: name });
 
   const roleArn = process.env.SCHEDULER_ROLE_ARN;
-  const scheduled = Boolean(roleArn && targetArn);
-  if (scheduled) {
+  const awsScheduled = Boolean(roleArn && targetArn);
+  if (awsScheduled) {
     try {
       const { CreateScheduleCommand } = await import('@aws-sdk/client-scheduler');
       await (await schedulerClient()).send(
@@ -229,7 +231,11 @@ export async function createWatch(input, { targetArn, email } = {}) {
     }
   }
 
-  return { watchId: rec.watchId, dueAtUtc: rec.dueAtUtc.toISOString(), scheduled };
+  return {
+    watchId: rec.watchId,
+    dueAtUtc: rec.dueAtUtc.toISOString(),
+    scheduled: awsScheduled || Boolean(localScheduler),
+  };
 }
 
 export async function listWatches(email) {
@@ -315,4 +321,62 @@ export async function runWatch({ watchId }) {
   await sendNotification({ title: 'Easy Drop-In', text, config: webhook });
   await markNotified(watchId);
   return { sent: true };
+}
+
+// Self-hosted in-process scheduler: replaces AWS EventBridge Scheduler when
+// running as a long-lived Node server. Prunes expired local watches atomically
+// and fires all due watches in parallel (bounded to MAX_ATTEMPTS retries).
+export async function runDueWatches({ now = Date.now(), runner = runWatch } = {}) {
+  if (!tableName()) {
+    await watchesStore.update((map) => {
+      let changed = false;
+      for (const [id, rec] of Object.entries(map)) {
+        if (rec.expiresAt && rec.expiresAt * 1000 < now) {
+          delete map[id];
+          changed = true;
+        }
+      }
+      return changed ? { next: map } : undefined;
+    });
+  }
+
+  const records = await listRecords();
+  const due = records.filter((rec) => {
+    if (rec.notified) return false;
+    if ((rec.attempts || 0) >= MAX_ATTEMPTS) return false;
+    if (rec.expiresAt && rec.expiresAt * 1000 < now) return false;
+    const dueMs = Date.parse(rec.dueAtUtc);
+    return Number.isFinite(dueMs) && dueMs <= now && !inFlightWatches.has(rec.watchId);
+  });
+
+  if (!due.length) return [];
+
+  const fired = [];
+  await Promise.allSettled(
+    due.map(async (rec) => {
+      inFlightWatches.add(rec.watchId);
+      try {
+        const result = await runner({ watchId: rec.watchId });
+        fired.push({ watchId: rec.watchId, result });
+      } catch (e) {
+        console.error('scheduled watch failed', rec.watchId, e);
+        await recordFailedAttempt(rec.watchId, e.message).catch(() => {});
+      } finally {
+        inFlightWatches.delete(rec.watchId);
+      }
+    }),
+  );
+
+  return fired;
+}
+
+export function startWatchScheduler({ intervalMs = Number(process.env.WATCH_POLL_MS || 15000) } = {}) {
+  if (process.env.SCHEDULER_ROLE_ARN) return () => {};
+  const tick = () => {
+    runDueWatches().catch((e) => console.error('watch scheduler tick failed', e));
+  };
+  tick();
+  const timer = setInterval(tick, intervalMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  return () => clearInterval(timer);
 }

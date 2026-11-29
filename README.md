@@ -34,59 +34,28 @@ The frontend defaults to `http://localhost:8787`; override with `VITE_API_URL`.
 ## Run with Docker
 
 ```bash
-docker compose up --build
+AUTH_SECRET="$(openssl rand -hex 32)" docker compose up --build
 ```
 
-Then open http://localhost:5173 (API on http://localhost:8787). To point the built frontend at a different API URL, pass a build arg:
+Then open http://localhost:8787 (a single container serves both the built frontend and the API, with data persisted in a Docker volume mounted at `/data`).
 
-```bash
-docker build --build-arg VITE_API_URL=https://your-api.execute-api.us-west-2.amazonaws.com -t easy-drop-in .
-```
+## Deploy (Self-Hosted with Coolify + Tailscale)
 
-## Deploy
+This app is deployed to a self-hosted Debian server using **Coolify** and **Tailscale** (with **ngrok** supported as a fallback).
 
-### Backend (AWS)
-
-One-time bootstrap of the CI deploy role. This creates the GitHub OIDC provider (if missing), the `easy-drop-in-deploy` IAM role scoped to this repo/branch, and its permissions:
-
-```bash
-./bootstrap/setup-oidc-role.sh
-```
-
-Then add the role ARN the script prints as a repo secret `AWS_ROLE_ARN`:
-
-```bash
-gh secret set AWS_ROLE_ARN --body "arn:aws:iam::<ACCOUNT_ID>:role/easy-drop-in-deploy"
-```
-
-After that, `.github/workflows/deploy-backend.yml` builds and deploys with SAM on every push to `main` touching `backend/`, and can also be run on demand from the Actions tab.
-
-To deploy manually instead:
-
-```bash
-cd backend
-sam build && sam deploy --guided
-```
-
-`SPORTS_CALENDARS` (env var) controls which ANC calendars are merged. Default: `46,10,9,15,11,49,5` (floor hockey, basketball, volleyball, racquet sports, soccer, other sports, open gym).
+`.github/workflows/deploy.yml` runs backend tests, builds and smoke-tests the Docker image, and triggers a Coolify deploy webhook over Tailscale (requires repo secrets `COOLIFY_WEBHOOK_URL`, `COOLIFY_API_TOKEN`, and optionally `TS_OAUTH_CLIENT_ID` / `TS_OAUTH_SECRET`). Mount a persistent Docker volume at `/data` and set `AUTH_SECRET` in the container environment.
 
 #### Registration alerts
 
-The **Notify me** button stores a watch in DynamoDB and, on AWS, creates an EventBridge Scheduler one-time schedule at the registration-open time. When it fires, the Lambda posts a webhook message with the event details and a deep link. Sign in to use it: the message goes to the webhook saved in your account preferences (falling back to the server default). Locally, watches are stored in `backend/.cache/watches.json` and `POST /watch/run` fires one immediately for testing.
+The **Notify me** button stores watches in `${DATA_DIR:-backend/.cache}/watches.json` (mounted at `/data` in Docker) and runs an in-process scheduler in `backend/server.mjs` that fires webhook alerts automatically when online registration opens. Sign in to use it: alerts go to the webhook saved in your account preferences (falling back to the server `NOTIFY_*` defaults). In local dev, `POST /watch/run` can fire a watch immediately for testing.
 
 #### Accounts
 
-Email + password accounts (`/auth/signup`, `/auth/login`) use scrypt hashing and HMAC-signed session tokens; store favourites and a notification webhook via `PUT /profile`. Set the token-signing secret on deploy — as a `AuthSecret` CloudFormation parameter, the `AUTH_SECRET` GitHub secret used by the workflow, or `AUTH_SECRET` in the Lambda env:
-
-```bash
-openssl rand -hex 32   # generate once, then add as the AUTH_SECRET GitHub secret or set on the function
-```
+Email + password accounts (`/auth/signup`, `/auth/login`) use scrypt hashing and HMAC-signed session tokens; favourites and per-user webhooks are stored via `PUT /profile` in `${DATA_DIR:-backend/.cache}/users.json`. In production (`NODE_ENV=production`), `AUTH_SECRET` must be set (generate once with `openssl rand -hex 32`).
 
 **Automated ANC sign-up is not possible with these accounts.** App accounts are separate from the City of Vancouver/ActiveNet login, and ANC's own sign-in/checkout is protected by reCAPTCHA v3, one-time codes (OTP) and payment. Nothing here stores or replays ANC credentials; the alert deep-links the user to finish the protected steps themselves.
 
-### Frontend (GitHub Pages)
-
-Add the API Gateway base URL as a repo secret `VITE_API_URL` (e.g. `https://abc123.execute-api.us-west-2.amazonaws.com`), then push to `main`. The `.github/workflows/deploy.yml` workflow builds and publishes `frontend/dist`.
+> Looking for the legacy AWS SAM + GitHub Pages setup? See [AWS_SETUP.md](./AWS_SETUP.md).
 
 ## Notes
 
